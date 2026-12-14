@@ -1,0 +1,85 @@
+name: NO Boxoffice (Today)
+
+on:
+  schedule: [{cron: '0 */2 * * *'}]
+  workflow_dispatch:
+
+concurrency: {group: no-boxoffice, cancel-in-progress: false}
+permissions: {contents: read}
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 1}
+
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests curl_cffi cloudscraper beautifulsoup4 cryptography
+
+      - name: Prepare NO scraper (decrypt main.py OR use plaintext norway_scraper.py)
+        env: {CODE_ENCRYPTION_PASSWORD: '${{ secrets.CODE_ENCRYPTION_PASSWORD }}'}
+        run: |
+          python - <<'PY'
+          import os, shutil, sys
+          from pathlib import Path
+          MAGIC, SALT, NONCE, ITER = b"PYENC1", 16, 12, 600_000
+          src_enc, src_pln, dst = Path("main.py"), Path("norway_scraper.py"), Path("/tmp/norway_scraper.py")
+          if src_enc.exists() and src_enc.read_bytes().startswith(MAGIC):
+              print("▸ main.py detected as encrypted → decrypting …")
+              from cryptography.hazmat.primitives import hashes
+              from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              data = src_enc.read_bytes(); body = data[len(MAGIC):]
+              salt, nonce, ct = body[:SALT], body[SALT:SALT+NONCE], body[SALT+NONCE:]
+              pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+              if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
+              key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=ITER).derive(pw.encode())
+              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+              print(f"✓ Decrypted → {dst} ({dst.stat().st_size} bytes)"); sys.exit(0)
+          if src_pln.exists():
+              print("▸ main.py absent/not encrypted → using norway_scraper.py")
+              shutil.copyfile(src_pln, dst); print(f"✓ Copied → {dst}"); sys.exit(0)
+          if src_enc.exists():
+              print("▸ main.py exists but is plaintext → using it")
+              shutil.copyfile(src_enc, dst); print(f"✓ Copied → {dst}"); sys.exit(0)
+          sys.exit("✗ Neither main.py nor norway_scraper.py found")
+          PY
+
+      - name: Compute Oslo today
+        run: |
+          TARGET=$(TZ='Europe/Oslo' date +%Y-%m-%d)
+          echo "TARGET_DATE=$TARGET" >> "$GITHUB_ENV"
+          echo "Oslo today: $TARGET"
+
+      - name: Run boxoffice scrape (retry on push failure)
+        env:
+          TARGET_DATE: ${{ env.TARGET_DATE }}
+          GH_TOKEN: ${{ secrets.NO_REPO_PAT }}
+          GH_REPO: text2027mail/norway
+          GH_BRANCH: main
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            echo "═══ Attempt $attempt/3 — NO boxoffice ($TARGET_DATE) ═══"
+            python -u /tmp/norway_scraper.py --mode-label boxoffice --scope indian
+            rc=$?
+            case $rc in
+              0) exit 0 ;;
+              1|3) exit $rc ;;
+              2) [ $attempt -lt 3 ] && sleep $((attempt*30)) || exit 2 ;;
+              *) sleep 15 ;;
+            esac
+          done
+          exit 2
+
+      - name: Wipe prepared script
+        if: always()
+        run: rm -f /tmp/norway_scraper.py
